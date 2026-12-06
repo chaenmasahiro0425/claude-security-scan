@@ -8,6 +8,7 @@ import re
 import stat
 from pathlib import Path
 
+from . import localnet
 from .common import WHOLE, Result, run, short_err
 
 M = "mac"
@@ -22,7 +23,8 @@ def scan(cfg: dict) -> Result:
     _autologin_screenlock(r)
     if cfg.get("mac", {}).get("check_updates", True):
         _updates(r)
-    _listening(r)
+    own_exposed = _listening(r)
+    localnet.scan(r, cfg.get("mac", {}), own_exposed, _load_plist)
     _ssh(r)
     _secret_files(r)
     _launch_items(r)
@@ -108,8 +110,9 @@ def _updates(r: Result):
           "システム設定 → 一般 → ソフトウェアアップデート から適用する（再起動が必要なものは作業の区切りで）")
 
 
-def _listening(r: Result):
-    """外部から接続を受け付けているTCPポート（127.0.0.1 以外で LISTEN）。"""
+def _listening(r: Result) -> set[str]:
+    """外部から接続を受け付けているTCPポート（127.0.0.1 以外で LISTEN）。
+    sudo なしの lsof で見えるのは自分のプロセスだけ。ほかのユーザーの分は localnet が接続で確かめる。"""
     _, out, _ = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"])
     exposed: dict[str, set[str]] = {}
     for line in out.splitlines()[1:]:
@@ -128,6 +131,7 @@ def _listening(r: Result):
         r.add(M, sev, f"外部から接続を受け付けるポート {port}" + (f"（{name}）" if name else ""), f"tcp/{port}",
               "プロセス: " + ", ".join(sorted(cmds)),
               "使っていない共有機能・開発サーバーなら止めるか 127.0.0.1 にバインドする。公衆Wi-Fiでは特に注意")
+    return set(exposed)
 
 
 def _ssh(r: Result):
@@ -207,7 +211,7 @@ def _launch_items(r: Result):
         for p in sorted(d.glob("*.plist")):
             data = _load_plist(p)
             if data is None:
-                r.cov(M, f"常駐 {p.name}", "error", "plistを読めない", blocks=[("常駐", p.name)])
+                r.cov(M, f"常駐 {p.name}", "error", "plistを読めない", blocks=[("常駐", p.name), (localnet.RELAY, p.name)])
                 continue
             prog = data.get("Program") or (data.get("ProgramArguments") or [""])[0]
             label = data.get("Label", p.stem)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .common import SEV_JA, SEVERITIES
 
-MOD_JA = {"mac": "Mac本体", "repos": "コード・リポジトリ", "github": "GitHub", "web": "Webサイト・Vercel", "aws": "AWS", "gcp": "Google Cloud", "azure": "Azure",
+MOD_JA = {"mac": "Mac本体", "repos": "コード・リポジトリ", "github": "GitHub", "web": "Webサイト・Vercel", "dns": "DNS・メール認証", "aws": "AWS", "gcp": "Google Cloud", "azure": "Azure",
           "cloudflare": "Cloudflare", "supabase": "Supabase", "gmail": "メール・Googleアカウント"}
 COLORS = {"critical": "#c62828", "high": "#ef6c00", "medium": "#f9a825", "low": "#1e88e5", "info": "#78909c"}
 
@@ -19,7 +19,8 @@ def blocked(f: dict, coverage: list[dict]) -> bool:
         if c.get("module") != f["module"] or c.get("status") == "ok":
             continue
         for title, target in c.get("blocks") or [("", c.get("item", ""))]:
-            if title == "*" or (title in f["title"] and target in f["target"]):
+            hit = f["target"] == target[1:] if target.startswith("=") else target in f["target"]
+            if title == "*" or (title in f["title"] and hit):
                 return True
     return False
 
