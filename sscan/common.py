@@ -56,7 +56,8 @@ class Coverage:
     status: str  # ok / skip / error
     message: str = ""
     # この確認が通らなかったときに「解消」「新規」の判定から外す指摘の範囲。
-    # (タイトルに含む文字列, 対象に含む文字列) の組。省略時は対象に item を含む指摘。("*","*") はモジュール全体
+    # (タイトルに含む文字列, 対象に含む文字列) の組。省略時は対象に item を含む指摘。("*","*") はモジュール全体。
+    # 対象を "=" で始めると完全一致になる（"=a.example.com" は b-a.example.com に当たらない）
     blocks: list = None
 
     def __post_init__(self):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""security-scan: Mac・コード・GitHub・Web/Vercel・AWS・Gmail を読み取り専用で横断チェックする。
+"""security-scan: Mac・コード・GitHub・Web/Vercel・DNS・クラウド・Gmail を読み取り専用で横断チェックする。
 
 使い方:
   security-scan                    # 全部
@@ -20,10 +20,10 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sscan import aws, azure, cloudflare, gcp, github, gmail, mac, report, repos, supabase, web  # noqa: E402
+from sscan import aws, azure, cloudflare, dns, gcp, github, gmail, mac, report, repos, supabase, web  # noqa: E402
 from sscan.common import ROOT, WHOLE, Result, run  # noqa: E402
 
-MODULES = {"mac": mac, "repos": repos, "github": github, "web": web, "aws": aws, "gcp": gcp, "azure": azure,
+MODULES = {"mac": mac, "repos": repos, "github": github, "web": web, "dns": dns, "aws": aws, "gcp": gcp, "azure": azure,
            "cloudflare": cloudflare, "supabase": supabase, "gmail": gmail}
 REPORTS = Path(os.environ.get("SECURITY_SCAN_REPORTS", ROOT / "reports"))
 CONFIG_CANDIDATES = [Path.home() / ".config/security-scan/config.toml", ROOT / "config.toml"]
@@ -98,17 +98,28 @@ def main():
 
 
 def _previous(current: Path, mods: set[str]):
-    """同じモジュール構成で回した直近のレポートを前回とみなす（部分実行で差分が壊れないように）。"""
+    """同じモジュール構成で回した直近のレポートを前回とみなす（部分実行で差分が壊れないように）。
+    検査モジュールを足した直後は、それを含む前回がまだ無い。そのときは新しいモジュールを条件から外して前回を探し、
+    新しいモジュールの指摘は「新規」に数えない（比べる相手がいないため）。ほかのモジュールの NEW・解消はそのまま出る。"""
+    seen, recent = set(), {}
     for d in sorted(REPORTS.glob("20*"), reverse=True):
         if d == current or d.name.endswith("_demo") or not (d / "findings.json").exists():
             continue
         try:
             data = json.loads((d / "findings.json").read_text())
-            if set(data["meta"]["modules"]) >= mods:
-                return ([f for f in data["findings"] if f["module"] in mods and {"key", "severity", "title", "target"} <= f.keys()],
-                        data.get("coverage", []))
+            have = set(data["meta"]["modules"])
+            prev = [f for f in data["findings"] if f["module"] in mods and {"key", "severity", "title", "target"} <= f.keys()]
         except (json.JSONDecodeError, KeyError, TypeError):
             continue
+        if have >= mods:
+            return prev, data.get("coverage", [])
+        seen |= have
+        if frozenset(have) not in recent and len(recent) < 30:  # モジュール構成ごとに、いちばん新しい1件だけ手元に残す
+            recent[frozenset(have)] = (prev, data.get("coverage", []))
+    fresh = mods - seen
+    for have, (prev, cov) in recent.items() if fresh else []:
+        if have >= mods - fresh:
+            return prev, cov + [{"module": m, "item": "初回", "status": "skip", "blocks": [["*", "*"]]} for m in sorted(fresh)]
     return None, []
 
 

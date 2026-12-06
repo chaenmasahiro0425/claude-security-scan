@@ -3,6 +3,10 @@
 
 [mac]
 check_updates = true            # softwareupdate -l（30秒ほどかかる）
+lan_probe = true                # 自分以外（root など）のプロセスが開けているポートを、このMac自身のLANアドレスへの接続で確かめる
+# probe_ports = ["7890-7899", 1080, 1087, 3128, 8080, 8118, 8888, 8889, 9090, 9097, 3000, 5173, 8000]
+relay_check = true              # ローカルの中継プログラム（Clash / mihomo 系）の制御口を GET で確かめる
+# relay_controller_ports = [9090, 9097]   # 常駐の引数に出てこない中継も、このポートの制御口なら見つける
 
 [repos]
 # 省略時は ~/dev ~/work ~/projects ~/src ~/code ~/Developer ~/repos ~/git のうち存在するもの
@@ -22,6 +26,21 @@ include_vercel_app = false
 vercel_env_detail = true
 max_sites = 150
 urls = []                       # Vercel 以外で公開しているサイト。例: ["example.com", "www.example.com"]
+exclude = []
+vercel_app_check = true         # <プロジェクト名>.vercel.app の本番URLが認証なしで開くかを GET で確かめる（状態コードとタイトルだけ記録）
+vercel_app_workers = 4          # 同時に送る数（最大8）
+vercel_app_max_requests = 400   # この検査で送る GET の総数の上限
+# タイトルにこの語があるのに認証なしで開くページは「中」に上げる
+# sensitive_title_words = ["社内", "社外秘", "機密", "限定", "関係者", "オファー", "internal", "confidential"]
+
+[dns]
+vercel = true                   # Vercel のドメイン一覧・プロジェクトのドメイン・DNSレコードを対象に入れる
+domains = []                    # 親ドメイン（SPF・DMARC・DKIM・CAA を見る）。例: ["example.com"]
+hosts = []                      # 行き先を確かめたいサブドメイン。例: ["old-lp.example.com"]。[web] urls も対象に入る
+# guess_labels = ["www", "blog", "lp"]   # 親ドメインごとに引く「よくある名前」。既定は30個ほど。[] にすれば引かない
+# dkim_selectors = ["google", "selector1", "selector2"]   # 既定は代表的な18個
+max_hosts = 300
+max_requests = 400              # 行き先の確認で送る GET の総数の上限（1ホストにつき最大2回）
 exclude = []
 
 [aws]
