@@ -1,6 +1,7 @@
 """ローカルのgitリポジトリ: コミット履歴の秘密情報（gitleaks）・.env の追跡・依存の既知脆弱性（osv-scanner）。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,8 @@ from pathlib import Path
 from .common import WHOLE, ROOT, Result, run, run_json, short_err, tool
 
 GITLEAKS = OSV = None
+# どちらかがもう一方の一部にならない題名にする（比較から外す指定は、題名の一部で当てるため）
+OSV_TITLE, LOOSE_TITLE = "依存パッケージに既知の脆弱性", "git未登録の lock に既知の脆弱性"
 
 M = "repos"
 SKIP_DIRS = {"node_modules", ".venv", "venv", ".next", "dist", "build", ".git", "__pycache__", ".cache", "vendor", "Pods"}
@@ -89,7 +92,7 @@ def scan(cfg: dict) -> Result:
         r.cov(M, "gitleaks", "skip", "未インストール（scripts/install-tools.sh で入る）。秘密情報の検査を省略", blocks=[("秘密情報", "")])
     if not OSV:
         c = {**c, "osv": False}
-        r.cov(M, "osv-scanner", "skip", "未インストール（scripts/install-tools.sh で入る）。依存の脆弱性検査を省略", blocks=[("依存パッケージ", "")])
+        r.cov(M, "osv-scanner", "skip", "未インストール（scripts/install-tools.sh で入る）。依存の脆弱性検査を省略", blocks=[(OSV_TITLE, ""), (LOOSE_TITLE, "")])
     roots = c.get("roots") or [d for d in DEFAULT_ROOTS if Path(os.path.expanduser(d)).is_dir()]
     found = discover(roots, c.get("exclude", ["/_archive/", "/node_modules/"]), c.get("max_depth", 6))
     repos = sorted(found.values())
@@ -159,6 +162,14 @@ def _tracked_locks(repo: Path) -> list[str] | None:
     return [str(repo / f) for f in out.split("\0") if LOCK.search(f) and (repo / f).is_file()]
 
 
+def _digest(path: str) -> str:
+    """中身が同じ lock（ビルドの出力や、つながりの切れた作業用コピー）を重ねて数えないための値。"""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return path
+
+
 def _nfc(path: str) -> str:
     """macOS では git の一覧と実ファイルで濁点の持ち方が違うことがあるので、比べる前にそろえる。"""
     return unicodedata.normalize("NFC", path)
@@ -178,34 +189,44 @@ def _locks(repo: Path, known: set[str]) -> tuple[list[str], list[str], Counter] 
     n = Counter()
     here = {own := _common_dir(repo)}
     picked, places = {_nfc(p) for p in locks}, {(own, _nfc(os.path.relpath(p, repo))) for p in locks}
-    kinds, loose = {str(repo): "untracked"}, []
+    seen = {_digest(p) for p in locks}
+    # フォルダごとの扱い: (数えない相手か, 相対パスの起点, 起点の共通ディレクトリ)
+    kinds, loose = {str(repo): (False, str(repo), own)}, []
     for dirpath, dirnames, filenames in os.walk(repo):
-        kind = kinds.pop(dirpath)
-        if kind != "copies" and dirpath != str(repo) and (".git" in dirnames or ".git" in filenames):
-            common = _common_dir(Path(dirpath))
-            if common in known or common in here:
-                kind = "copies"
-            elif common:
-                here.add(common)
-            for p in _tracked_locks(Path(dirpath)) or []:
-                place = (common, _nfc(os.path.relpath(p, dirpath)))
-                if common in here and place not in places:
-                    places.add(place)
-                    picked.add(_nfc(p))
-                    locks.append(p)
+        skip, base, common = kinds.pop(dirpath)
+        if not skip and dirpath != str(repo) and (".git" in dirnames or ".git" in filenames) and (found := _common_dir(Path(dirpath))):
+            if found in known and found not in here:
+                skip = True  # 単独で検査する（または対象外と決めた）リポジトリ
+            else:
+                base, common = dirpath, found
+                here.add(found)
+                for p in _tracked_locks(Path(dirpath)) or []:
+                    place = (common, _nfc(os.path.relpath(p, base)))
+                    if place not in places:
+                        places.add(place)
+                        picked.add(_nfc(p))
+                        seen.add(_digest(p))
+                        locks.append(p)
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        kinds.update({os.path.join(dirpath, d): kind for d in dirnames})
-        rest = [p for f in sorted(filenames) if LOCK.search(p := os.path.join(dirpath, f)) and _nfc(p) not in picked]
-        n[kind] += len(rest)
-        if kind == "untracked":
-            loose += rest
-    n["checked"] = len(locks)
+        kinds.update({os.path.join(dirpath, d): (skip, base, common) for d in dirnames})
+        for f in sorted(filenames):
+            p = os.path.join(dirpath, f)
+            if not LOCK.search(p) or _nfc(p) in picked or not os.path.isfile(p):
+                continue
+            place = (common, _nfc(os.path.relpath(p, base)))
+            if skip or place in places or (d := _digest(p)) in seen:
+                n["copies"] += 1
+                continue
+            places.add(place)
+            seen.add(d)
+            loose.append(p)
+    n["checked"], n["untracked"] = len(locks), len(loose)
     return locks, loose, n
 
 
 def _lock_counts(n: Counter) -> str:
     return (f"lock {n['checked'] + n['untracked']}件を検査（うち git未登録 {n['untracked']}）"
-            f"・重複として対象外 {n['copies']}件（作業用コピーや別に扱うリポジトリの分）")
+            f"・重複として対象外 {n['copies']}件（作業用コピー・別に扱うリポジトリ・中身が同じもの）。本体の外にある作業用コピーは見ていない")
 
 
 UNREADABLE = re.compile(r"extraction failed|could not determine extractor|failed to resolve path")
@@ -217,15 +238,16 @@ def _osv_results(locks: list[str], timeout: int) -> tuple[list[dict], list[str],
     if len(locks) <= MAX_LOCKS:
         # 先頭の ":" は「種類はファイル名で決める」の指定。パスに ":" が入っていても取り違えられない
         rc, out, err = run([OSV, "scan", "source", "--format", "json", *[a for p in locks for a in ("--lockfile", f":{p}")]], timeout)
-        # 脆弱性ありだと exit 1 になるので rc ではなく stdout の JSON で判定する
+        # 0＝なし・1＝脆弱性あり・128＝対象なし。通信できないときなどは、JSON が空の結果で出ても 127 になる
         try:
             data = json.loads(out[out.find("{"):]) if "{" in out else None
         except json.JSONDecodeError:
             data = None
-        if data is not None or rc in (0, 128) or "No package sources found" in (err + out):
-            return (data or {}).get("results") or [], [], ""
+        results = (data or {}).get("results") or []
+        if rc in (0, 128) or (rc == 1 and data is not None) or "No package sources found" in (err + out):
+            return results, [], ""
         if len(locks) == 1 or not UNREADABLE.search(err):
-            return [], locks, short_err(err[-200:]) or f"exit {rc}"
+            return results, locks, short_err(err[-200:]) or f"exit {rc}"
     # 読めない lock が1つでもあると全体が止まるので、半分ずつに分けて読める分は検査する
     mid = len(locks) // 2
     (r1, bad1, e1), (r2, bad2, e2) = _osv_results(locks[:mid], timeout), _osv_results(locks[mid:], timeout)
@@ -234,10 +256,12 @@ def _osv_results(locks: list[str], timeout: int) -> tuple[list[dict], list[str],
 
 def _deps(r: Result, repo: Path, where: str, is_public: bool, inactive: bool, timeout: int, known: set[str], tally: list[Counter]):
     label = _label(repo)
-    blocks = [("依存パッケージ", label + "  ")]
+    # 確認できなかったときに、前回との比較から外す指摘（登録済み・未登録で分ける）
+    blocks = [(OSV_TITLE, label + "  ")]
+    loose_blocks = [(LOOSE_TITLE, label + "  ")]
     got = _locks(repo, known)
     if got is None:
-        r.cov(M, f"osv {label}", "error", "git ls-files を読めない", blocks=blocks)
+        r.cov(M, f"osv {label}", "error", "git ls-files を読めない", blocks=blocks + loose_blocks)
         return
     locks, loose, n = got
     tally.append(n)
@@ -251,7 +275,7 @@ def _deps(r: Result, repo: Path, where: str, is_public: bool, inactive: bool, ti
         results, bad, err = _osv_results(paths, timeout)
         if bad:
             names = ", ".join(os.path.relpath(p, repo) for p in bad[:3])
-            r.cov(M, f"osv {label}", "error", f"検査できない lock {len(bad)}件（{names}）: {err}", blocks=blocks)
+            r.cov(M, f"osv {label}", "error", f"検査できない lock {len(bad)}件（{names}）: {err}", blocks=loose_blocks if extra else blocks)
         _osv(r, {"results": results}, where, is_public, inactive, extra)
 
 
@@ -328,7 +352,7 @@ def _osv(r: Result, data: dict, where: str, is_public: bool, inactive: bool, loo
     if inactive or loose:
         worst = {"high": "medium", "medium": "low"}.get(worst, "low")
     summary = " / ".join(f"{k}:{v}" for k, v in counts.items() if v)
-    r.add(M, worst, "依存パッケージに既知の脆弱性" + ("（git未登録の lock）" if loose else ""), where,
+    r.add(M, worst, LOOSE_TITLE if loose else OSV_TITLE, where,
           f"{total}件（{summary}）\n" + "\n".join(t for _, t in sorted(top)[:12]),
           "npm audit fix / pip install -U <pkg> 等で更新し、動作確認してからPR。休眠中なら archive 化も検討",
           key=f"osv-loose|{where}" if loose else f"osv|{where}")

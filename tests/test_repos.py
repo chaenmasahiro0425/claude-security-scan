@@ -27,9 +27,10 @@ def git(repo: Path, *args):
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=GIT_ENV)
 
 
-def put(path: Path, text: str = "{}"):
+def put(path: Path, text: str | None = None):
+    """text を省くと、場所ごとに違う中身にする（中身が同じ lock は1つとして数えるため）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(json.dumps({"name": str(path)}) if text is None else text)
 
 
 def make_repo(path: Path, *locks: str):
@@ -73,6 +74,29 @@ class PickLocks(unittest.TestCase):
         put(self.repo / "node_modules/x/package-lock.json")  # 入れた部品の中身は数えない
         self.assertEqual(self.pick(), (["package-lock.json"], (1, 0, 1)))
         self.assertEqual(self.loose, [str(self.repo / "sub/package-lock.json")])
+
+    def test_untracked_lock_only_in_a_worktree_is_kept(self):
+        make_repo(self.repo, "package-lock.json")
+        for name in ("one", "two"):
+            copy = self.repo / ".claude/worktrees" / name
+            git(self.repo, "worktree", "add", "-q", "-b", name, str(copy))
+            put(copy / "newapp/yarn.lock")  # まだ git に登録していない新しいアプリ
+        self.assertEqual(self.pick(), (["package-lock.json"], (1, 3, 1)))
+        self.assertEqual(self.loose, [str(self.repo / ".claude/worktrees/one/newapp/yarn.lock")])
+
+    def test_same_content_is_counted_once(self):
+        make_repo(self.repo, "package-lock.json")
+        put(self.repo / "out/package-lock.json", (self.repo / "package-lock.json").read_text())  # ビルドの出力
+        put(self.repo / "a/yarn.lock", "same")
+        put(self.repo / "b/yarn.lock", "same")
+        self.assertEqual(self.pick(), (["package-lock.json"], (1, 2, 1)))
+        self.assertEqual(self.loose, [str(self.repo / "a/yarn.lock")])
+
+    def test_broken_link_is_not_passed(self):
+        make_repo(self.repo, "package-lock.json")
+        (self.repo / "w").mkdir()
+        (self.repo / "w/yarn.lock").symlink_to(self.top / "nowhere")
+        self.assertEqual((self.pick(), self.loose), ((["package-lock.json"], (1, 0, 0)), []))
 
     def test_deleted_lock_is_not_passed(self):
         make_repo(self.repo, "package-lock.json", "old/yarn.lock")
@@ -131,7 +155,7 @@ class RunOsv(unittest.TestCase):
         self.assertEqual(calls[0][-4:], ["--lockfile", ":/a/yarn.lock", "--lockfile", ":/b/go.mod"])
         self.assertTrue(r.findings[0].detail.startswith("2件（high:2）"))
         self.assertEqual([(c.status, c.message) for c in r.coverage],
-                         [("ok", "lock 2件を検査（うち git未登録 0）・重複として対象外 3件（作業用コピーや別に扱うリポジトリの分）")])
+                         [("ok", "lock 2件を検査（うち git未登録 0）・重複として対象外 3件（作業用コピー・別に扱うリポジトリ・中身が同じもの）。本体の外にある作業用コピーは見ていない")])
 
     def test_one_broken_lock_does_not_hide_the_others(self):
         bad = f"{self.REPO}/bad/yarn.lock"
@@ -151,7 +175,7 @@ class RunOsv(unittest.TestCase):
         r, calls = self.deps(["/a/yarn.lock"], {"checked": 1, "untracked": 2}, loose=["/a/x/yarn.lock", "/a/y/yarn.lock"])
         self.assertEqual(len(calls), 2)
         self.assertEqual([(f.severity, f.title, f.detail[:2]) for f in r.findings],
-                         [("medium", "依存パッケージに既知の脆弱性", "1件"), ("low", "依存パッケージに既知の脆弱性（git未登録の lock）", "2件")])
+                         [("medium", "依存パッケージに既知の脆弱性", "1件"), ("low", "git未登録の lock に既知の脆弱性", "2件")])
         self.assertEqual(len({f.key for f in r.findings}), 2)
 
     def test_repository_with_only_untracked_locks_keeps_its_finding(self):
@@ -161,12 +185,60 @@ class RunOsv(unittest.TestCase):
         self.assertEqual(report.diff(*as_dicts, [c.to_dict() for c in loose.coverage])[1], [])
         self.assertEqual([(f.severity, f.key) for f in loose.findings], [(f.severity, f.key) for f in tracked.findings])
 
+    def test_offline_run_is_an_error_not_a_clean_result(self):
+        # 通信できないとき osv-scanner は、空の結果の JSON を出しつつ exit 127 で終わる
+        offline = lambda cmd, timeout=0, cwd=None: (127, '{"results": []}', "failed to query osv.dev: no such host")  # noqa: E731
+        r = Result()
+        with mock.patch.object(repos, "run", offline), mock.patch.object(repos, "OSV", "osv-scanner"), \
+                mock.patch.object(repos, "_locks", lambda repo, known: (["/a/yarn.lock"], ["/a/x/yarn.lock"], Counter(checked=1, untracked=1))):
+            repos._deps(r, self.REPO, f"{self.REPO}  (example-inc/app)", False, False, 10, set(), [])
+        self.assertEqual((r.findings, sum(c.status == "error" for c in r.coverage)), ([], 2))
+        before, _ = self.deps(["/a/yarn.lock"], {"checked": 1, "untracked": 1}, loose=["/a/x/yarn.lock"])
+        prev, now = [f.to_dict() for f in before.findings], [c.to_dict() for c in r.coverage]
+        self.assertEqual(report.diff([], prev, now)[1], [])       # 「解消」にしない
+        self.assertEqual(report.diff(prev, [], [], now)[0], set())  # 復旧した回に「新規」にしない
+
+    def test_broken_untracked_lock_does_not_hide_new_tracked_findings(self):
+        r, _ = self.deps(["/a/yarn.lock"], {"checked": 1, "untracked": 1}, broken="/a/x/yarn.lock", loose=["/a/x/yarn.lock"])
+        now, cov = [f.to_dict() for f in r.findings], [c.to_dict() for c in r.coverage]
+        self.assertEqual([c["status"] for c in cov if c["status"] != "ok"], ["error"])
+        self.assertEqual(report.diff(now, [], cov, cov)[0], {f["key"] for f in now})
+
     def test_unreadable_list_is_not_resolved(self):
         r = Result()
         with mock.patch.object(repos, "_locks", lambda repo, known: None):
             repos._deps(r, self.REPO, f"{self.REPO}  (example-inc/app)", False, False, 10, set(), [])
         before = {"module": "repos", "severity": "high", "title": "依存パッケージに既知の脆弱性", "target": f"{self.REPO}  (example-inc/app)", "key": "k"}
         self.assertEqual(report.diff([], [before], [c.to_dict() for c in r.coverage])[1], [])
+
+
+class DiffTwins(unittest.TestCase):
+    """lock を git に登録した・外しただけでは「解消」「新規」にしない。"""
+    X = "~/app  (example-inc/app)"
+
+    def f(self, loose: bool, total: int, sev: str) -> dict:
+        return {"module": "repos", "severity": sev, "title": repos.LOOSE_TITLE if loose else repos.OSV_TITLE, "target": self.X,
+                "key": ("osv-loose|" if loose else "osv|") + self.X, "detail": f"{total}件（high:{total}）"}
+
+    def diff(self, before: list[dict], after: list[dict]):
+        new, resolved = report.diff(after, before)
+        return sorted(k.split("|")[0] for k in new), [f["key"].split("|")[0] for f in resolved]
+
+    def test_registering_untracked_lock(self):
+        self.assertEqual(self.diff([self.f(False, 3, "high"), self.f(True, 2, "medium")], [self.f(False, 5, "high")]), ([], []))
+
+    def test_registering_an_unrelated_lock(self):
+        self.assertEqual(self.diff([self.f(False, 2, "high")], [self.f(True, 2, "medium")]), ([], []))
+
+    def test_unregistering_lock(self):
+        self.assertEqual(self.diff([self.f(True, 2, "medium")], [self.f(False, 2, "medium")]), ([], []))
+
+    def test_real_fix_is_resolved(self):
+        self.assertEqual(self.diff([self.f(False, 3, "high"), self.f(True, 2, "medium")], [self.f(True, 2, "medium")]), ([], ["osv"]))
+        self.assertEqual(self.diff([self.f(False, 3, "high")], []), ([], ["osv"]))
+
+    def test_new_untracked_finding_is_new(self):
+        self.assertEqual(self.diff([self.f(False, 3, "high")], [self.f(False, 3, "high"), self.f(True, 1, "medium")]), (["osv-loose"], []))
 
 
 if __name__ == "__main__":
