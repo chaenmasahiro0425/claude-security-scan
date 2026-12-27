@@ -22,6 +22,7 @@ def result() -> Result:
       "23件（critical:2 / high:9 / medium:12）\nnext@14.1.0: GHSA-xxxx（見本）", "npm audit fix 等で更新し、動作確認してからPR")
     a("github", "high", "組織で2段階認証が必須になっていない", "example-inc", "", "Settings → Authentication security で必須化", key="gh-2fa|example-inc")
     a("github", "high", "2段階認証を設定していないメンバー", "example-inc / taro-sample", "", "本人に2FA設定を依頼する")
+    a("github", "high", "2段階認証を設定していない外部コラボレーター", "example-inc / partner-sample", "", "本人に2FA設定を依頼する。契約が終わった人なら削除する")
     a("web", "critical", "公開してはいけないファイルが見える: /.env", "lp.example.com", "https://lp.example.com/.env",
       "デプロイ対象から除外し、中のキーをすぐローテーション")
     a("web", "low", "セキュリティヘッダーが不足", "www.example.com", "不足: Content-Security-Policy", "vercel.json の headers に追加")

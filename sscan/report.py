@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -24,17 +25,41 @@ def blocked(f: dict, coverage: list[dict]) -> bool:
     return False
 
 
+def _twin(key: str) -> str | None:
+    """依存の指摘は、lock が git に登録されているかでキーが変わる。登録し直しただけのときに見比べる相手。"""
+    for a, b in (("osv|", "osv-loose|"), ("osv-loose|", "osv|")):
+        if key.startswith(a):
+            return b + key[len(a):]
+    return None
+
+
+def _total(f: dict) -> int:
+    m = re.match(r"\d+", f.get("detail", ""))
+    return int(m.group()) if m else 0
+
+
+def _relabelled(gone: dict, prev: dict, cur: dict) -> bool:
+    """消えた指摘が、直ったのではなく相手のキーへ移っただけか。相手が前からあるときは、件数が増えていれば移ったとみなす。"""
+    t = _twin(gone["key"])
+    return t in cur and (t not in prev or _total(cur[t]) > _total(prev[t]))
+
+
 def diff(findings: list[dict], prev: list[dict] | None, coverage: list[dict] = (), prev_coverage: list[dict] = ()):
     """新規＝前回に無いキー、または重要度が上がったもの。解消＝今回消えたもの。
     確認できなかった範囲は比較しない（前回見えなかった→NEWにしない／今回見えなかった→解消にしない）。"""
     if prev is None:
         return set(), []
     order = {s: i for i, s in enumerate(SEVERITIES)}
-    prev_sev = {f["key"]: f["severity"] for f in prev}
-    cur_keys = {f["key"] for f in findings}
+    before, cur = {f["key"]: f for f in prev}, {f["key"]: f for f in findings}
+
+    def base(f: dict) -> dict | None:
+        t = _twin(f["key"])
+        return before.get(f["key"]) or (before.get(t) if t not in cur else None)
+
     new = {f["key"] for f in findings if not blocked(f, prev_coverage) and (
-           f["key"] not in prev_sev or order[f["severity"]] < order.get(prev_sev[f["key"]], 99))}
-    resolved = [f for f in prev if f["key"] not in cur_keys and f["severity"] != "info" and not blocked(f, coverage)]
+           (b := base(f)) is None or order[f["severity"]] < order.get(b["severity"], 99))}
+    resolved = [f for f in prev if f["key"] not in cur and f["severity"] != "info" and not blocked(f, coverage)
+                and not _relabelled(f, before, cur)]
     return new, resolved
 
 

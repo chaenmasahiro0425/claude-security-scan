@@ -64,7 +64,8 @@ def _org(r: Result, org: str):
         return
     if info.get("two_factor_requirement_enabled") is False:
         r.add(M, "high", "組織で2段階認証が必須になっていない", org, "",
-              f"https://github.com/organizations/{org}/settings/security で「Require two-factor authentication」をオン（未設定メンバーは外れるので事前周知）")
+              f"https://github.com/organizations/{org}/settings/security で「Require two-factor authentication」をオン"
+              "（未設定のメンバーは設定するまで組織に入れなくなり、外部コラボレーターは組織から外れるので事前周知）")
     elif info.get("two_factor_requirement_enabled") is None:
         r.cov(M, f"{org} 2FA必須設定", "skip", "owner権限がないため取得不可", blocks=[("2段階認証が必須", org)])
     if info.get("members_can_create_public_repositories"):
@@ -77,6 +78,12 @@ def _org(r: Result, org: str):
     no2fa, err = _api(f"orgs/{org}/members?filter=2fa_disabled&per_page=100", paginate=True)
     for m in no2fa or []:
         r.add(M, "high", "2段階認証を設定していないメンバー", f"{org} / {m['login']}", "", "本人に2FA設定を依頼する")
+    out2fa, err = _api(f"orgs/{org}/outside_collaborators?filter=2fa_disabled&per_page=100", paginate=True)
+    if out2fa is None:
+        r.cov(M, f"{org} 外部コラボレーターの2FA", "skip", short_err(err), blocks=[("設定していない外部コラボレーター", f"{org} / ")])
+    for m in out2fa or []:
+        r.add(M, "high", "2段階認証を設定していない外部コラボレーター", f"{org} / {m['login']}", "",
+              "本人に2FA設定を依頼する。契約が終わった人なら削除する")
     outside, _ = _api(f"orgs/{org}/outside_collaborators?per_page=100", paginate=True)
     for m in outside or []:
         r.add(M, "info", "外部コラボレーター（組織外のアカウント）", f"{org} / {m['login']}", "",
