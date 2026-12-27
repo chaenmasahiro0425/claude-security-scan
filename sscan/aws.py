@@ -9,6 +9,8 @@ from .common import WHOLE, Result, run, run_json, short_err, tool
 
 M = "aws"
 RISKY_PORTS = {22: "SSH", 3389: "RDP", 3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis", 27017: "MongoDB", 9200: "Elasticsearch"}
+# get-account-summary のうち、ルートユーザーでログイン・操作できる認証情報の有無を表す項目
+ROOT_CREDENTIALS = ("AccountPasswordPresent", "AccountAccessKeysPresent", "AccountSigningCertificatesPresent")
 
 
 def _aws(profile: str, *args, region: str | None = None, timeout: int = 90):
@@ -55,9 +57,16 @@ def _account(r: Result, p: str, acct: str, regions: list[str]):
     if summ:
         s = summ["SummaryMap"]
         if s.get("AccountMFAEnabled") == 0:
-            r.add(M, "critical", "ルートユーザーにMFAがない", tgt,
-                  "Organizationsのメンバーアカウントで、ルート認証情報を一元管理機能で削除済みなら実害なし（その場合は管理アカウント側で確認）",
-                  "ルートでログインしMFA（できればハードウェアキー）を登録。またはOrganizationsの『ルートアクセスの一元管理』でルート認証情報を削除")
+            # 応答に項目が無いときは「残っている」とみなす（見落とすより余分に出す）
+            if any(s.get(k, 1) != 0 for k in ROOT_CREDENTIALS):
+                r.add(M, "critical", "ルートユーザーにMFAがない", tgt,
+                      "ルートのパスワード・アクセスキー・署名証明書のどれかが残っている（AWSの応答に項目が無いときも残っているとみなす）",
+                      "ルートでログインしMFA（できればハードウェアキー）を登録。またはOrganizationsの『ルートアクセスの一元管理』でルート認証情報を削除")
+            else:
+                r.add(M, "info", "ルートユーザーの認証情報がない", tgt,
+                      "パスワード・アクセスキー・署名証明書がどれも無いので、MFAが無くても緊急にはしない",
+                      "MFAの登録は不要。Organizationsのメンバーアカウントなら『ルートアクセスの一元管理』が有効かを管理アカウントで確認"
+                      "（無効だと、ルートのメールを受け取れる人がパスワードを再設定できる）")
         if s.get("AccountAccessKeysPresent"):
             r.add(M, "critical", "ルートユーザーのアクセスキーが存在する", tgt, "", "IAM → セキュリティ認証情報 からルートのアクセスキーを削除")
     else:
