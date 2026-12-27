@@ -98,6 +98,7 @@ bash ~/.claude/skills/security-scan/scripts/install-schedule.sh   # 毎週月曜
 
 ## 制限
 
+- 依存パッケージの検査は、git に登録された lock だけを見ます。作業用コピー（worktree）の lock は、本体の同じ場所にあれば重複とみなして数えません。登録していない lock は検査せず、件数を「確認できなかった項目」に出します
 - Google Workspace 全体の管理設定（社員の2段階認証の強制など）は Admin API の委任が必要なため対象外です
 - AWS のリージョン単位の検査（セキュリティグループ・RDS・GuardDuty）は、既定で東京（ap-northeast-1）とバージニア（us-east-1）だけです。ほかのリージョンを使っている場合は設定の `[aws] regions` に足してください
 - 外部サイトへの攻撃的な検査（総当たり・ファジング）はしません。自分が管理するサイトだけを対象にしてください

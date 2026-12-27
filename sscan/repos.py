@@ -5,6 +5,8 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,9 +18,25 @@ M = "repos"
 SKIP_DIRS = {"node_modules", ".venv", "venv", ".next", "dist", "build", ".git", "__pycache__", ".cache", "vendor", "Pods"}
 ENV_TRACKED = re.compile(r"(^|/)\.env(\.[\w-]+)?$")
 ENV_OK = re.compile(r"\.(example|sample|template|dist|defaults?)$", re.I)
+# osv-scanner が --lockfile で読めるファイル名（2.7 で確認）。読めない名前を渡すと、その回の検査が全部止まる
+LOCK = re.compile(r"""(?:^|/)(?:
+    package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock
+    |[^/]*requirements[^/]*\.txt|poetry\.lock|Pipfile\.lock|pdm\.lock|uv\.lock|pylock(?:\.[^/]+)?\.toml
+    |Gemfile\.lock|gems\.locked|go\.mod|Cargo\.lock|composer\.lock|mix\.lock|conan\.lock|renv\.lock
+    |pom\.xml|(?:buildscript-)?gradle\.lockfile|gradle/verification-metadata\.xml
+    |pubspec\.lock|package_config\.json|Package\.resolved|stack\.yaml\.lock|cabal\.project\.freeze
+    |packages\.lock\.json|packages\.config|[^/]+\.deps\.json
+)$""", re.X)
 
 
-def discover(roots: list[str], exclude: list[str], max_depth: int) -> list[Path]:
+def _common_dir(repo: Path) -> str:
+    """git の共通ディレクトリ。worktree どうしと本体で同じ値になる。読めなければ空文字。"""
+    _, out, _ = run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"], 10)
+    return out.strip()
+
+
+def discover(roots: list[str], exclude: list[str], max_depth: int) -> dict[str, Path]:
+    """見つけたリポジトリを {git の共通ディレクトリ: フォルダ} で返す。"""
     found = []
     for root in roots:
         root = Path(os.path.expanduser(root))
@@ -36,9 +54,8 @@ def discover(roots: list[str], exclude: list[str], max_depth: int) -> list[Path]
     # worktree は本体と履歴を共有するので、git の共通ディレクトリごとに1つ（パスが最も短いもの）だけ残す
     by_common: dict[str, Path] = {}
     for repo in sorted(set(found), key=lambda x: (len(x.parts), str(x))):
-        _, out, _ = run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"], 10)
-        by_common.setdefault(out.strip() or str(repo), repo)
-    return sorted(by_common.values())
+        by_common.setdefault(_common_dir(repo) or str(repo), repo)
+    return by_common
 
 
 def _remote(repo: Path) -> str:
@@ -74,15 +91,21 @@ def scan(cfg: dict) -> Result:
         c = {**c, "osv": False}
         r.cov(M, "osv-scanner", "skip", "未インストール（scripts/install-tools.sh で入る）。依存の脆弱性検査を省略", blocks=[("依存パッケージ", "")])
     roots = c.get("roots") or [d for d in DEFAULT_ROOTS if Path(os.path.expanduser(d)).is_dir()]
-    repos = discover(roots, c.get("exclude", ["/_archive/", "/node_modules/"]), c.get("max_depth", 6))
+    found = discover(roots, c.get("exclude", ["/_archive/", "/node_modules/"]), c.get("max_depth", 6))
+    repos = sorted(found.values())
     owners, public = _owners_and_public()
     # 他者のリポジトリを手元にcloneしただけのもの（llama.cpp 等）は自分の漏えい・脆弱性ではないので外す
     theirs = [p for p in repos if owners and (rm := _remote(p)) and rm.split("/")[0] not in owners]
     repos = [p for p in repos if p not in theirs]
     r.cov(M, "対象リポジトリ", "ok", f"{len(repos)}件（他者のリポジトリ {len(theirs)}件は対象外）")
+    tally: list[Counter] = []
     with ThreadPoolExecutor(max_workers=c.get("workers", 4)) as ex:
-        for sub in ex.map(lambda p: _safe_repo(p, public, c), repos):
+        for sub in ex.map(lambda p: _safe_repo(p, public, c, set(found), tally), repos):
             r.extend(sub)
+    if c.get("osv", True):
+        n = sum(tally, Counter())
+        # git未登録の lock は見ていないので「問題なし」と区別できるよう skip にする（指摘の比較には影響させない）
+        r.cov(M, "依存の検査の対象外", "skip" if n["untracked"] else "ok", _lock_counts(n), blocks=[("依存の検査の対象外", "")])
     for d in c.get("secret_dirs", ["~/.claude/skills"]):
         _scan_dir(r, Path(os.path.expanduser(d)))
     return r
@@ -116,9 +139,9 @@ def _scan_dir(r: Result, d: Path):
         Path(rp).unlink(missing_ok=True)
 
 
-def _safe_repo(repo: Path, public: set[str], c: dict) -> Result:
+def _safe_repo(repo: Path, public: set[str], c: dict, known: set[str], tally: list[Counter]) -> Result:
     try:
-        return _scan_repo(repo, public, c)
+        return _scan_repo(repo, public, c, known, tally)
     except Exception as e:  # noqa: BLE001  1リポの失敗で全体を止めない
         r = Result()
         r.cov(M, _label(repo), "error", type(e).__name__, blocks=[("", _label(repo) + "  ")])
@@ -129,7 +152,106 @@ def _label(repo: Path) -> str:
     return str(repo).replace(str(Path.home()), "~")
 
 
-def _scan_repo(repo: Path, public: set[str], c: dict) -> Result:
+def _tracked_locks(repo: Path) -> list[str] | None:
+    """git に登録されていて、いま手元にもある lock の絶対パス。一覧を読めなければ None。"""
+    rc, out, _ = run(["git", "-C", str(repo), "ls-files", "-z"], 60)  # -z: 日本語のパスを引用符つきに変えさせない
+    if rc != 0:
+        return None
+    return [str(repo / f) for f in out.split("\0") if LOCK.search(f) and (repo / f).is_file()]
+
+
+def _nfc(path: str) -> str:
+    """macOS では git の一覧と実ファイルで濁点の持ち方が違うことがあるので、比べる前にそろえる。"""
+    return unicodedata.normalize("NFC", path)
+
+
+def _locks(repo: Path, known: set[str]) -> tuple[list[str], Counter] | None:
+    """検査する lock と、件数の内訳（checked / copies / untracked）。一覧を読めなければ None。
+
+    フォルダごと検査すると、中にある作業用コピー（worktree）や別のリポジトリの分まで重ねて数えてしまうので、
+    git に登録された lock だけを選ぶ。known は単独で検査する（または対象外と決めた）リポジトリの共通ディレクトリ。
+    重複ではないものは、見落とさないようここで一緒に見る:
+    - known に無い入れ子のリポジトリ（max_depth より深い所など）の lock
+    - 作業用コピーの lock のうち、本体の同じ場所には無いもの（同じ場所のものは1つだけ）"""
+    locks = _tracked_locks(repo)
+    if locks is None:
+        return None
+    n = Counter()
+    here = {own := _common_dir(repo)}
+    picked, places = {_nfc(p) for p in locks}, {(own, _nfc(os.path.relpath(p, repo))) for p in locks}
+    kinds = {str(repo): "untracked"}
+    for dirpath, dirnames, filenames in os.walk(repo):
+        kind = kinds.pop(dirpath)
+        if kind != "copies" and dirpath != str(repo) and (".git" in dirnames or ".git" in filenames):
+            common = _common_dir(Path(dirpath))
+            if common in known or common in here:
+                kind = "copies"
+            elif common:
+                here.add(common)
+            for p in _tracked_locks(Path(dirpath)) or []:
+                place = (common, _nfc(os.path.relpath(p, dirpath)))
+                if common in here and place not in places:
+                    places.add(place)
+                    picked.add(_nfc(p))
+                    locks.append(p)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        kinds.update({os.path.join(dirpath, d): kind for d in dirnames})
+        n[kind] += sum(1 for f in filenames if LOCK.search(p := os.path.join(dirpath, f)) and _nfc(p) not in picked)
+    n["checked"] = len(locks)
+    return locks, n
+
+
+def _lock_counts(n: Counter) -> str:
+    return (f"lock {n['checked']}件を検査・対象外 {n['copies'] + n['untracked']}件"
+            f"（作業用コピーや別に扱うリポジトリの分 {n['copies']}・git未登録 {n['untracked']}）")
+
+
+UNREADABLE = re.compile(r"extraction failed|could not determine extractor|failed to resolve path")
+MAX_LOCKS = 500  # 1回に渡す lock の数。多すぎるとコマンドの長さの上限を超える
+
+
+def _osv_results(locks: list[str], timeout: int) -> tuple[list[dict], list[str], str]:
+    """osv-scanner の結果と、検査できなかった lock、そのエラー文。"""
+    if len(locks) <= MAX_LOCKS:
+        # 先頭の ":" は「種類はファイル名で決める」の指定。パスに ":" が入っていても取り違えられない
+        rc, out, err = run([OSV, "scan", "source", "--format", "json", *[a for p in locks for a in ("--lockfile", f":{p}")]], timeout)
+        # 脆弱性ありだと exit 1 になるので rc ではなく stdout の JSON で判定する
+        try:
+            data = json.loads(out[out.find("{"):]) if "{" in out else None
+        except json.JSONDecodeError:
+            data = None
+        if data is not None or rc in (0, 128) or "No package sources found" in (err + out):
+            return (data or {}).get("results") or [], [], ""
+        if len(locks) == 1 or not UNREADABLE.search(err):
+            return [], locks, short_err(err[-200:]) or f"exit {rc}"
+    # 読めない lock が1つでもあると全体が止まるので、半分ずつに分けて読める分は検査する
+    mid = len(locks) // 2
+    (r1, bad1, e1), (r2, bad2, e2) = _osv_results(locks[:mid], timeout), _osv_results(locks[mid:], timeout)
+    return r1 + r2, bad1 + bad2, e1 or e2
+
+
+def _deps(r: Result, repo: Path, where: str, is_public: bool, inactive: bool, timeout: int, known: set[str], tally: list[Counter]):
+    label = _label(repo)
+    blocks = [("依存パッケージ", label + "  ")]
+    got = _locks(repo, known)
+    if got is None:
+        r.cov(M, f"osv {label}", "error", "git ls-files を読めない", blocks=blocks)
+        return
+    locks, n = got
+    tally.append(n)
+    if n["copies"] or n["untracked"]:
+        unseen = not locks and n["untracked"]  # git未登録の lock しか無い。前回の指摘を「解消」と扱わせない
+        r.cov(M, f"依存の検査 {label}", "skip" if unseen else "ok", _lock_counts(n), blocks=blocks if unseen else [])
+    if not locks:
+        return
+    results, bad, err = _osv_results(locks, timeout)
+    if bad:
+        names = ", ".join(os.path.relpath(p, repo) for p in bad[:3])
+        r.cov(M, f"osv {label}", "error", f"検査できない lock {len(bad)}件（{names}）: {err}", blocks=blocks)
+    _osv(r, {"results": results}, where, is_public, inactive)
+
+
+def _scan_repo(repo: Path, public: set[str], c: dict, known: set[str], tally: list[Counter]) -> Result:
     r = Result()
     remote = _remote(repo)
     is_public = remote in public
@@ -169,16 +291,7 @@ def _scan_repo(repo: Path, public: set[str], c: dict) -> Result:
 
     # 3) 依存の既知脆弱性
     if c.get("osv", True):
-        # 脆弱性ありだと exit 1 になるので rc ではなく stdout の JSON で判定する
-        rc, out, err = run([OSV, "scan", "source", "-r", "--format", "json", str(repo)], timeout=c.get("osv_timeout", 300))
-        try:
-            data = json.loads(out[out.find("{"):]) if "{" in out else None
-        except json.JSONDecodeError:
-            data = None
-        if data is None and rc not in (0, 128) and "No package sources found" not in (err + out):
-            r.cov(M, f"osv {_label(repo)}", "error", short_err(err[-200:]), blocks=[("依存パッケージ", _label(repo) + "  ")])
-        if data:
-            _osv(r, data, where, is_public, inactive)
+        _deps(r, repo, where, is_public, inactive, c.get("osv_timeout", 300), known, tally)
     return r
 
 
