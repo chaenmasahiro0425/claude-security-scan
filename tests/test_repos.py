@@ -49,7 +49,7 @@ class PickLocks(unittest.TestCase):
         self.repo = self.top / "app"
 
     def pick(self, *known: Path):
-        locks, n = repos._locks(self.repo, {repos._common_dir(p) for p in (self.repo, *known)})
+        locks, self.loose, n = repos._locks(self.repo, {repos._common_dir(p) for p in (self.repo, *known)})
         return sorted(os.path.relpath(p, self.repo) for p in locks), (n["checked"], n["copies"], n["untracked"])
 
     def test_worktree_copies_are_not_counted_twice(self):
@@ -67,11 +67,12 @@ class PickLocks(unittest.TestCase):
             git(copy, "add", "console/yarn.lock")
         self.assertEqual(self.pick(), ([".claude/worktrees/one/console/yarn.lock", "package-lock.json"], (2, 3, 0)))
 
-    def test_untracked_lock_is_left_out_but_counted(self):
+    def test_untracked_lock_is_kept_apart(self):
         make_repo(self.repo, "package-lock.json")
         put(self.repo / "sub/package-lock.json")
         put(self.repo / "node_modules/x/package-lock.json")  # 入れた部品の中身は数えない
         self.assertEqual(self.pick(), (["package-lock.json"], (1, 0, 1)))
+        self.assertEqual(self.loose, [str(self.repo / "sub/package-lock.json")])
 
     def test_deleted_lock_is_not_passed(self):
         make_repo(self.repo, "package-lock.json", "old/yarn.lock")
@@ -106,7 +107,7 @@ def osv_result(path: str) -> dict:
 class RunOsv(unittest.TestCase):
     REPO = Path("/tmp/example/app")
 
-    def deps(self, locks: list[str], n: dict, broken: str = "") -> tuple[Result, list[list[str]]]:
+    def deps(self, locks: list[str], n: dict, broken: str = "", loose: list[str] = []) -> tuple[Result, list[list[str]]]:
         calls = []
 
         def fake(cmd, timeout=0, cwd=None):
@@ -118,19 +119,19 @@ class RunOsv(unittest.TestCase):
 
         r, tally = Result(), []
         with mock.patch.object(repos, "run", fake), mock.patch.object(repos, "OSV", "osv-scanner"), \
-                mock.patch.object(repos, "_locks", lambda repo, known: (locks, Counter(n))):
+                mock.patch.object(repos, "_locks", lambda repo, known: (locks, loose, Counter(n))):
             repos._deps(r, self.REPO, f"{self.REPO}  (example-inc/app)", False, False, 10, set(), tally)
         self.assertEqual(tally, [Counter(n)])
         return r, calls
 
     def test_only_given_locks_are_passed(self):
-        r, calls = self.deps(["/a/yarn.lock", "/b/go.mod"], {"checked": 2, "copies": 3, "untracked": 1})
+        r, calls = self.deps(["/a/yarn.lock", "/b/go.mod"], {"checked": 2, "copies": 3})
         self.assertEqual(len(calls), 1)
         self.assertNotIn("-r", calls[0])
         self.assertEqual(calls[0][-4:], ["--lockfile", ":/a/yarn.lock", "--lockfile", ":/b/go.mod"])
         self.assertTrue(r.findings[0].detail.startswith("2件（high:2）"))
         self.assertEqual([(c.status, c.message) for c in r.coverage],
-                         [("ok", "lock 2件を検査・対象外 4件（作業用コピーや別に扱うリポジトリの分 3・git未登録 1）")])
+                         [("ok", "lock 2件を検査（うち git未登録 0）・重複として対象外 3件（作業用コピーや別に扱うリポジトリの分）")])
 
     def test_one_broken_lock_does_not_hide_the_others(self):
         bad = f"{self.REPO}/bad/yarn.lock"
@@ -146,9 +147,24 @@ class RunOsv(unittest.TestCase):
         self.assertTrue(r.findings[0].detail.startswith("1201件"))
         self.assertEqual(r.coverage, [])
 
-    def test_nothing_checked_is_not_resolved(self):
-        r, calls = self.deps([], {"untracked": 2})
-        self.assertEqual((calls, r.findings, [c.status for c in r.coverage]), ([], [], ["skip"]))
+    def test_untracked_locks_are_reported_one_step_lower(self):
+        r, calls = self.deps(["/a/yarn.lock"], {"checked": 1, "untracked": 2}, loose=["/a/x/yarn.lock", "/a/y/yarn.lock"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([(f.severity, f.title, f.detail[:2]) for f in r.findings],
+                         [("medium", "依存パッケージに既知の脆弱性", "1件"), ("low", "依存パッケージに既知の脆弱性（git未登録の lock）", "2件")])
+        self.assertEqual(len({f.key for f in r.findings}), 2)
+
+    def test_repository_with_only_untracked_locks_keeps_its_finding(self):
+        tracked, _ = self.deps(["/a/yarn.lock"], {"checked": 1})
+        loose, _ = self.deps([], {"untracked": 1}, loose=["/a/yarn.lock"])
+        as_dicts = [[f.to_dict() for f in r.findings] for r in (loose, tracked)]
+        self.assertEqual(report.diff(*as_dicts, [c.to_dict() for c in loose.coverage])[1], [])
+        self.assertEqual([(f.severity, f.key) for f in loose.findings], [(f.severity, f.key) for f in tracked.findings])
+
+    def test_unreadable_list_is_not_resolved(self):
+        r = Result()
+        with mock.patch.object(repos, "_locks", lambda repo, known: None):
+            repos._deps(r, self.REPO, f"{self.REPO}  (example-inc/app)", False, False, 10, set(), [])
         before = {"module": "repos", "severity": "high", "title": "依存パッケージに既知の脆弱性", "target": f"{self.REPO}  (example-inc/app)", "key": "k"}
         self.assertEqual(report.diff([], [before], [c.to_dict() for c in r.coverage])[1], [])
 

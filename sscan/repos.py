@@ -104,8 +104,7 @@ def scan(cfg: dict) -> Result:
             r.extend(sub)
     if c.get("osv", True):
         n = sum(tally, Counter())
-        # git未登録の lock は見ていないので「問題なし」と区別できるよう skip にする（指摘の比較には影響させない）
-        r.cov(M, "依存の検査の対象外", "skip" if n["untracked"] else "ok", _lock_counts(n), blocks=[("依存の検査の対象外", "")])
+        r.cov(M, "依存の検査の内訳", "ok", _lock_counts(n))
     for d in c.get("secret_dirs", ["~/.claude/skills"]):
         _scan_dir(r, Path(os.path.expanduser(d)))
     return r
@@ -165,8 +164,8 @@ def _nfc(path: str) -> str:
     return unicodedata.normalize("NFC", path)
 
 
-def _locks(repo: Path, known: set[str]) -> tuple[list[str], Counter] | None:
-    """検査する lock と、件数の内訳（checked / copies / untracked）。一覧を読めなければ None。
+def _locks(repo: Path, known: set[str]) -> tuple[list[str], list[str], Counter] | None:
+    """git に登録された lock・未登録の lock・件数の内訳（checked / copies / untracked）。一覧を読めなければ None。
 
     フォルダごと検査すると、中にある作業用コピー（worktree）や別のリポジトリの分まで重ねて数えてしまうので、
     git に登録された lock だけを選ぶ。known は単独で検査する（または対象外と決めた）リポジトリの共通ディレクトリ。
@@ -179,7 +178,7 @@ def _locks(repo: Path, known: set[str]) -> tuple[list[str], Counter] | None:
     n = Counter()
     here = {own := _common_dir(repo)}
     picked, places = {_nfc(p) for p in locks}, {(own, _nfc(os.path.relpath(p, repo))) for p in locks}
-    kinds = {str(repo): "untracked"}
+    kinds, loose = {str(repo): "untracked"}, []
     for dirpath, dirnames, filenames in os.walk(repo):
         kind = kinds.pop(dirpath)
         if kind != "copies" and dirpath != str(repo) and (".git" in dirnames or ".git" in filenames):
@@ -196,14 +195,17 @@ def _locks(repo: Path, known: set[str]) -> tuple[list[str], Counter] | None:
                     locks.append(p)
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         kinds.update({os.path.join(dirpath, d): kind for d in dirnames})
-        n[kind] += sum(1 for f in filenames if LOCK.search(p := os.path.join(dirpath, f)) and _nfc(p) not in picked)
+        rest = [p for f in sorted(filenames) if LOCK.search(p := os.path.join(dirpath, f)) and _nfc(p) not in picked]
+        n[kind] += len(rest)
+        if kind == "untracked":
+            loose += rest
     n["checked"] = len(locks)
-    return locks, n
+    return locks, loose, n
 
 
 def _lock_counts(n: Counter) -> str:
-    return (f"lock {n['checked']}件を検査・対象外 {n['copies'] + n['untracked']}件"
-            f"（作業用コピーや別に扱うリポジトリの分 {n['copies']}・git未登録 {n['untracked']}）")
+    return (f"lock {n['checked'] + n['untracked']}件を検査（うち git未登録 {n['untracked']}）"
+            f"・重複として対象外 {n['copies']}件（作業用コピーや別に扱うリポジトリの分）")
 
 
 UNREADABLE = re.compile(r"extraction failed|could not determine extractor|failed to resolve path")
@@ -237,18 +239,20 @@ def _deps(r: Result, repo: Path, where: str, is_public: bool, inactive: bool, ti
     if got is None:
         r.cov(M, f"osv {label}", "error", "git ls-files を読めない", blocks=blocks)
         return
-    locks, n = got
+    locks, loose, n = got
     tally.append(n)
     if n["copies"] or n["untracked"]:
-        unseen = not locks and n["untracked"]  # git未登録の lock しか無い。前回の指摘を「解消」と扱わせない
-        r.cov(M, f"依存の検査 {label}", "skip" if unseen else "ok", _lock_counts(n), blocks=blocks if unseen else [])
-    if not locks:
-        return
-    results, bad, err = _osv_results(locks, timeout)
-    if bad:
-        names = ", ".join(os.path.relpath(p, repo) for p in bad[:3])
-        r.cov(M, f"osv {label}", "error", f"検査できない lock {len(bad)}件（{names}）: {err}", blocks=blocks)
-    _osv(r, {"results": results}, where, is_public, inactive)
+        r.cov(M, f"依存の検査 {label}", "ok", _lock_counts(n))
+    # git未登録の lock は手元の試作が多いので、登録済みの分と混ぜず1段下げて出す。
+    # 登録済みが1つも無いリポジトリでは、それが本体なので下げない
+    for paths, extra in ((locks or loose, False), (loose if locks else [], True)):
+        if not paths:
+            continue
+        results, bad, err = _osv_results(paths, timeout)
+        if bad:
+            names = ", ".join(os.path.relpath(p, repo) for p in bad[:3])
+            r.cov(M, f"osv {label}", "error", f"検査できない lock {len(bad)}件（{names}）: {err}", blocks=blocks)
+        _osv(r, {"results": results}, where, is_public, inactive, extra)
 
 
 def _scan_repo(repo: Path, public: set[str], c: dict, known: set[str], tally: list[Counter]) -> Result:
@@ -303,7 +307,7 @@ def _sev_of(group: dict) -> str:
     return "critical" if score >= 9 else "high" if score >= 7 else "medium" if score >= 4 else "low"
 
 
-def _osv(r: Result, data: dict, where: str, is_public: bool, inactive: bool):
+def _osv(r: Result, data: dict, where: str, is_public: bool, inactive: bool, loose: bool = False):
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
     top: list[tuple[str, str]] = []
     for res in data.get("results", []):
@@ -321,10 +325,10 @@ def _osv(r: Result, data: dict, where: str, is_public: bool, inactive: bool):
     # 依存の脆弱性は外から突ける状態か（本番で動いているか）が分からないので1段下げ、
     # 「緊急」は公開中の漏えいなど今すぐ悪用できるものに残す。休眠リポはさらに1段下げる
     worst = {"critical": "high", "high": "medium", "medium": "low"}.get(worst, "low")
-    if inactive:
+    if inactive or loose:
         worst = {"high": "medium", "medium": "low"}.get(worst, "low")
     summary = " / ".join(f"{k}:{v}" for k, v in counts.items() if v)
-    r.add(M, worst, "依存パッケージに既知の脆弱性", where,
+    r.add(M, worst, "依存パッケージに既知の脆弱性" + ("（git未登録の lock）" if loose else ""), where,
           f"{total}件（{summary}）\n" + "\n".join(t for _, t in sorted(top)[:12]),
           "npm audit fix / pip install -U <pkg> 等で更新し、動作確認してからPR。休眠中なら archive 化も検討",
-          key=f"osv|{where}")
+          key=f"osv-loose|{where}" if loose else f"osv|{where}")
